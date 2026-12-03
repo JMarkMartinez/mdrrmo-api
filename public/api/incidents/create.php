@@ -253,8 +253,9 @@ try {
        get_class($e) . ': ' . $e->getMessage()
    );
 
-   respond(500, [
+      respond(500, [
        'success' => false,
-       'message' => 'Unable to save the emergency report. Check the Render server logs.'
+       'message' => 'Unable to save the emergency report. Check the Render server logs.',
+       'debug' => get_class($e) . ': ' . $e->getMessage()
    ]);
 }
