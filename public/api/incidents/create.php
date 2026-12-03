@@ -278,6 +278,19 @@ try {
         );
     }
 
+    // Set photo_path to the link that serves the saved photo.
+    if ($photoBinary !== null) {
+        $pathStmt = $pdo->prepare(
+            'UPDATE public.emergency_incidents
+             SET photo_path = :photo_path
+             WHERE incident_id = :incident_id'
+        );
+        $pathStmt->execute([
+            ':photo_path'  => '/api/incidents/photo.php?id=' . (int)$incident['incident_id'],
+            ':incident_id' => (int)$incident['incident_id']
+        ]);
+    }
+
     respond(201, [
         'success'     => true,
         'message'     => 'Emergency report submitted successfully.',
