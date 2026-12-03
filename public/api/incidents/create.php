@@ -266,7 +266,8 @@ try {
 
     $stmt->execute();
 
-    if ($photoStream !== null) {
+    // pdo_pgsql may already have consumed or replaced the stream.
+    if (is_resource($photoStream)) {
         fclose($photoStream);
     }
 
