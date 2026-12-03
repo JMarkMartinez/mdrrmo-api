@@ -7,6 +7,8 @@ declare(strict_types=1);
  *
  * Inserts an emergency report into public.emergency_incidents.
  * Creates the required PostGIS geom value from longitude/latitude.
+ * Optional photo: sent as base64 JPEG (photo_base64) and stored in
+ * the photo_data / photo_mime columns.
  */
 
 header('Content-Type: application/json; charset=utf-8');
@@ -39,11 +41,10 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 }
 
 try {
-    // Find db_connection.php. Tries the common locations so a folder
-    // layout difference between local and Render does not break it.
+    // Find db_connection.php in the common locations.
     $dbCandidates = [
-        __DIR__ . '/../../src/db_connection.php',      // /var/www/html/src
-        __DIR__ . '/../../../src/db_connection.php',   // repo root above public/
+        __DIR__ . '/../../src/db_connection.php',
+        __DIR__ . '/../../../src/db_connection.php',
         __DIR__ . '/../src/db_connection.php',
     ];
 
@@ -56,9 +57,7 @@ try {
     }
 
     if ($dbFile === null) {
-        throw new RuntimeException(
-            'db_connection.php not found. Tried: ' . implode(', ', $dbCandidates)
-        );
+        throw new RuntimeException('db_connection.php not found.');
     }
 
     require_once $dbFile;
@@ -69,13 +68,14 @@ try {
         );
     }
 
-    // The existing frontend submits FormData.
+    // The website sends form fields.
     $emergencyType = trim((string)($_POST['emergency_type'] ?? ''));
     $description   = trim((string)($_POST['description'] ?? ''));
     $personsRaw    = $_POST['persons_affected'] ?? null;
     $latitudeRaw   = $_POST['latitude'] ?? null;
     $longitudeRaw  = $_POST['longitude'] ?? null;
     $accuracyRaw   = $_POST['gps_accuracy'] ?? null;
+    $photoBase64   = (string)($_POST['photo_base64'] ?? '');
 
     $allowedTypes = [
         'Flood',
@@ -155,55 +155,51 @@ try {
     }
 
     /*
-     * Optional photo:
-     * Validates the uploaded file only. This code does not store the photo.
-     * Photo storage needs a separate column or file-storage implementation.
+     * Optional photo (base64 JPEG from the website).
+     * Decode it, check the size, and confirm it is really a JPEG
+     * before storing it.
      */
-    if (
-        isset($_FILES['photo']) &&
-        $_FILES['photo']['error'] !== UPLOAD_ERR_NO_FILE
-    ) {
-        if ($_FILES['photo']['error'] !== UPLOAD_ERR_OK) {
+    $photoBinary = null;
+    $photoMime   = null;
+
+    if ($photoBase64 !== '') {
+        $decoded = base64_decode($photoBase64, true);
+
+        if ($decoded === false || $decoded === '') {
             respond(422, [
                 'success' => false,
-                'message' => 'The photo upload failed. Please try again.'
+                'message' => 'The photo could not be read. Please try again.'
             ]);
         }
 
-        if ((int)$_FILES['photo']['size'] > 5 * 1024 * 1024) {
+        if (strlen($decoded) > 2 * 1024 * 1024) {
             respond(422, [
                 'success' => false,
-                'message' => 'The photo must not exceed 5 MB.'
+                'message' => 'The photo must not exceed 2 MB.'
             ]);
         }
 
         $finfo = new finfo(FILEINFO_MIME_TYPE);
-        $mime  = $finfo->file($_FILES['photo']['tmp_name']);
+        $mime  = $finfo->buffer($decoded);
 
-        $allowedMimes = [
-            'image/jpeg',
-            'image/png',
-            'image/webp',
-            'image/gif'
-        ];
-
-        if (!in_array($mime, $allowedMimes, true)) {
+        if ($mime !== 'image/jpeg') {
             respond(422, [
                 'success' => false,
-                'message' => 'Upload a JPEG, PNG, WEBP, or GIF image.'
+                'message' => 'The photo must be a valid image.'
             ]);
         }
+
+        $photoBinary = $decoded;
+        $photoMime   = $mime;
     }
 
     $pdo = getDatabaseConnection();
 
     /*
-     * geom is NOT NULL in the database. Build it from longitude first,
-     * then latitude, using the WGS84 coordinate reference system.
+     * geom is NOT NULL: build it from longitude first, then latitude,
+     * using the WGS84 coordinate reference system.
      *
-     * Assumes these columns exist:
-     * emergency_type, latitude, longitude, gps_accuracy, geom,
-     * description, persons_affected, status, reported_at, updated_at.
+     * Requires the photo_data (bytea) and photo_mime (text) columns.
      */
     $sql = "
         INSERT INTO public.emergency_incidents (
@@ -214,6 +210,8 @@ try {
             geom,
             description,
             persons_affected,
+            photo_data,
+            photo_mime,
             status,
             reported_at,
             updated_at
@@ -229,6 +227,8 @@ try {
             ),
             :description,
             :persons_affected,
+            :photo_data,
+            :photo_mime,
             'reported',
             CURRENT_TIMESTAMP,
             CURRENT_TIMESTAMP
@@ -238,16 +238,37 @@ try {
 
     $stmt = $pdo->prepare($sql);
 
-    $stmt->execute([
-        ':emergency_type'   => $emergencyType,
-        ':latitude'         => $latitude,
-        ':longitude'        => $longitude,
-        ':gps_accuracy'     => $accuracy,
-        ':geom_longitude'   => $longitude,
-        ':geom_latitude'    => $latitude,
-        ':description'      => $description,
-        ':persons_affected' => $personsAffected
-    ]);
+    $stmt->bindValue(':emergency_type', $emergencyType, PDO::PARAM_STR);
+    $stmt->bindValue(':latitude', $latitude);
+    $stmt->bindValue(':longitude', $longitude);
+    $stmt->bindValue(
+        ':gps_accuracy',
+        $accuracy,
+        $accuracy === null ? PDO::PARAM_NULL : PDO::PARAM_STR
+    );
+    $stmt->bindValue(':geom_longitude', $longitude);
+    $stmt->bindValue(':geom_latitude', $latitude);
+    $stmt->bindValue(':description', $description, PDO::PARAM_STR);
+    $stmt->bindValue(':persons_affected', $personsAffected, PDO::PARAM_INT);
+
+    // bytea needs a stream with PDO PostgreSQL.
+    $photoStream = null;
+    if ($photoBinary !== null) {
+        $photoStream = fopen('php://memory', 'r+');
+        fwrite($photoStream, $photoBinary);
+        rewind($photoStream);
+        $stmt->bindParam(':photo_data', $photoStream, PDO::PARAM_LOB);
+        $stmt->bindValue(':photo_mime', $photoMime, PDO::PARAM_STR);
+    } else {
+        $stmt->bindValue(':photo_data', null, PDO::PARAM_NULL);
+        $stmt->bindValue(':photo_mime', null, PDO::PARAM_NULL);
+    }
+
+    $stmt->execute();
+
+    if ($photoStream !== null) {
+        fclose($photoStream);
+    }
 
     $incident = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -261,16 +282,16 @@ try {
         'success'     => true,
         'message'     => 'Emergency report submitted successfully.',
         'incident_id' => (int)$incident['incident_id'],
-        'reported_at' => $incident['reported_at']
+        'reported_at' => $incident['reported_at'],
+        'photo_saved' => $photoBinary !== null
     ]);
 
 } catch (Throwable $e) {
+    // The real error goes to the Render logs only.
     error_log('create.php error: ' . get_class($e) . ': ' . $e->getMessage());
 
     respond(500, [
         'success' => false,
-        'message' => 'Unable to save the emergency report. Check the Render server logs.',
-        // TEMPORARY: remove this line once the report saves correctly.
-        'debug'   => get_class($e) . ': ' . $e->getMessage()
+        'message' => 'Unable to save the emergency report. Check the Render server logs.'
     ]);
 }
